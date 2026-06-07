@@ -1,0 +1,496 @@
+批量公众号文章同步到头条号 — 业务说明与实施备忘
+
+
+【给接手 AI 的说明】
+  本文档描述的是「要做什么、为什么这样做、踩过哪些坑」。
+  不包含具体代码实现——代码以 GitHub 新下载的官方/上游版本为准，由你在此基础上改。
+  定制目标不变：日志批量提取微信链接 → 逐篇同步到头条草稿，支持正文头尾裁剪。
+
+  ★ 重要架构原则：能不改的代码尽量不改。
+  - 现有的微信→头条单篇同步流程已经可用（含图片转存、草稿保存、API 签名等），不需要改动。
+  - 本定制只是在现有同步能力之上，加一个「批量编排层」：循环提取 + 循环调用现有同步接口。
+  - 现有模块清单（不应修改）：
+      · packages/core/src/adapters/platforms/private/   — 头条 adapter（图片上传、草稿 API）
+      · packages/extension/src/content/toutiao.ts        — 头条页面 content script
+      · packages/extension/src/content/extractor.ts     — 微信文章提取器
+      · packages/extension/src/content/weixin.ts        — 微信页面 content script
+      · packages/extension/src/background/sync-service.ts — 同步服务
+      · packages/extension/src/adapters/index.ts         — 适配器注册/同步入口
+      · packages/extension/manifest.json                 — 权限/content_scripts 配置
+      · packages/extension/src/popup/stores/sync.ts      — 现有同步状态管理
+
+
+一、这个功能是干什么的
+
+在「文章同步助手」浏览器插件里，增加一个「批量日志转头条」面板。
+
+用途：你有一批微信公众号文章的链接（通常混在下载日志里），想一次性同步到今日头条号，并且存成草稿，自己再去头条后台检查、发布。
+
+只针对头条号，不影响知乎、百家号等其他平台。
+
+
+二、你需要提前准备好什么
+
+1. 浏览器里安装并启用定制版插件
+2. 浏览器已登录今日头条创作者后台（mp.toutiao.com），且与插件用的是同一个浏览器、同一账号
+3. 有一份包含微信文章链接的日志文本，格式类似：
+
+   [2026-06-06 14:15:53] [INFO] 开始下载：某某标题...，链接：http://mp.weixin.qq.com/s?xxx
+   [2026-06-06 14:17:02] [INFO] 另一篇文章...暂停下载
+
+4. （可选）想好正文要不要删开头几段、结尾几段
+
+
+三、怎么用（操作步骤）
+
+1. 打开插件，进入「批量日志转头条」页面
+2. 把整段日志粘贴到大输入框里
+3. 点「解析提取链接」
+   - 自动从日志里找出所有微信公众号文章链接
+   - 带「暂停下载」的那一行会被跳过，不算有效链接
+   - 重复链接会自动去重
+   - 下方会列出提取到的链接清单
+4. （可选）设置正文裁剪
+   - 「删除前 X 段」：正文最前面去掉 X 个段落
+   - 「删除后 Y 段」：正文最后面去掉 Y 个段落
+   - 不填或填 0 表示不裁剪
+   - 只裁正文段落，标题和封面不动
+5. 确认浏览器里头条号已登录
+6. 点「批量同步至头条草稿」
+7. 等全部跑完，到头条创作者后台查看草稿（见下文「草稿在哪里」）
+8. 成功记录最好能点「打开草稿」直达编辑页（这是应有体验，若界面没有需补）
+
+
+四、背后是怎么跑的（业务逻辑，一条一条来）
+
+整体流程：
+
+  粘贴日志 → 提取微信链接 → 按链接逐篇处理 → 每篇变成头条草稿
+
+每一篇文章的处理顺序：
+
+  ① 打开这篇微信文章，抓取标题、正文、封面
+  ② 如果设置了 X/Y，按配置去掉正文前面、后面的段落
+  ③ 把正文里的图片转存到头条（微信图床上的图头条用不了，必须先传到头条）
+  ④ 提交到头条，保存为草稿（不会自动发布）
+  ⑤ 处理下一篇
+
+重要规则：
+
+  - 一篇一篇按顺序做，不是同时开很多篇（避免微信、头条风控）
+  - 每篇之间会间隔几秒再处理下一篇（建议默认 5 秒，可调到 15～30 秒更稳）
+  - 某一篇失败了，跳过继续下一篇，最后汇总成功和失败列表
+  - 同步结果永远是「草稿」，需要你去头条后台手动发布
+  - 失败记录应标明失败环节：提取 / 同步 / 其他，方便排查
+
+
+五、日志里怎么识别有效链接
+
+只认这种开头的链接：http://mp.weixin.qq.com/s?
+
+规则：
+  - 从日志每一行里找链接
+  - 这一行如果包含「暂停下载」，整行忽略
+  - 同一个链接只保留一次
+  - 链接里如果有乱码符号，会自动修正成正常格式
+
+
+六、正文裁剪是什么意思
+
+有些公众号文章开头是引导关注、结尾是推荐阅读，同步到头条时可能想删掉。
+
+举例：
+  - 删前 2 段、删后 1 段：正文保留第 3 段到倒数第 2 段
+  - 如果文章段落太少，删完会没内容，那就整篇不裁，原文同步
+
+裁剪只对「同步到头条」生效，和微信原文、其他平台无关。
+
+注意：裁剪逻辑必须在有 DOM 的环境里做（popup 页面有 DOM、或者通过 content script 预处理），
+      不能假设 Service Worker 里有浏览器 DOM。
+      实施时建议在 popup 端或通过发送消息到已有 tab 的 content script 来做 HTML 段落裁剪。
+      如果用 DOMParser，确保在扩展页面（popup/editor）上下文中调用，不是 Service Worker。
+
+
+七、头条草稿在哪里（非常重要，用户常找错）
+
+图文文章草稿的正确入口（PC）：
+
+  mp.toutiao.com → 内容管理 → 作品管理 → 草稿箱
+  或直接打开：https://mp.toutiao.com/profile_v4/manage/draft
+
+容易混淆的点：
+  - 不是「微头条」草稿
+  - 不是今日头条 App 里「创作中心」的短内容草稿
+  - 同步的是「图文长文」，要在「作品管理」里找
+
+同步成功后，理想情况：
+  - 插件记录里有一条「打开草稿」链接，格式类似带 pgc_id 的编辑页
+  - 用户点链接能直接打开该篇，不必在列表里盲找
+
+
+八、头条同步的关键约束（架构层面，不含代码）
+
+这是定制版最容易踩坑的部分，实施时必须满足：
+
+1. 请求必须在「已登录的 mp.toutiao.com 页面环境」里发起
+   - 插件后台进程（Service Worker）单独发请求，往往缺头条的反爬/签名参数
+   - 表现：界面显示「同步成功」，但草稿箱里一篇都没有（假成功）
+   - 正确思路：复用或临时打开头条后台标签页，在页面上下文里调官方 Web 接口
+   - ★ 现有代码已实现此机制（toutiao content script + 头条 adapter），批量编排直接调现有同步接口即可，不需要重复造轮子
+
+2. 正文图片必须按头条规则转存，不能留微信外链
+   - 微信图床 URL 直接写进正文，头条会拒稿
+   - 典型报错：「图片uri非法,请重新上传」
+   - 头条要求：图片先上传到头条素材库，正文里的 img 要带头条认可的 uri 标识（不只是 src 换成外链）
+   - 外链图优先让头条服务器「拉图转存」，比「先下载大图再上传」更稳，不易 502
+   - ★ 现有头条 adapter 已实现此逻辑，批量编排直接复用
+
+3. 「成功」的判定不能只看接口有没有返回一个 id
+   - 还要确认 err 码为成功、id 有效
+   - 最好用户侧能打开草稿链接或能在草稿箱看到
+
+4. 502 / 503 等网关错误
+   - 多为头条侧短暂故障，或上传路径过重
+   - 应有有限次数重试、失败时刷新头条页面会话
+   - 错误提示要说明是「图片转存」还是「保存草稿」，不要笼统「头条请求失败」
+
+
+九、失败环节与常见报错（给用户看的语义）
+
+提取阶段（失败环节：提取）
+  - 微信链接打不开、正文为空、超时
+  - 提示前缀建议带 [提取]
+
+同步阶段（失败环节：同步）
+  - 头条未登录、图片转存失败、保存草稿被拒
+  - 提示前缀建议带 [同步]
+  - 已知同步类报错：
+      · 图片uri非法,请重新上传 → 正文里还有未转存的微信图或缺少头条 uri
+      · HTTP 502 → 头条网关/上传超时，可重试或加大篇间间隔
+
+其他（失败环节：其他）
+  - 环境类问题，例如后台里用了浏览器 DOM 能力导致报错
+  - 典型：DOMParser is not defined → 裁剪或 HTML 处理跑错了执行环境
+
+
+十、浏览器控制台里哪些报错可以忽略
+
+用户在 mp.toutiao.com 草稿页可能看到：
+
+  - vendors~xxx.js 里 reading 'network'、WebSocket 失败
+    → 多为头条自己前端的问题，不一定是我们插件导致
+
+  - [tea-sdk]ready is not valid JSON
+    → 若插件在所有网页监听 postMessage 并强转 JSON，会误报；应忽略非 JSON 消息
+
+  - runtime.lastError: message channel closed
+    → 扩展消息偶发，一般不影响主流程
+
+不要把上述当成「同步失败」的唯一依据，以插件记录里的失败环节和文案为准。
+
+
+十一、常见情况（用户 FAQ）
+
+链接提取为空
+  → 日志里可能没有有效微信链接，或全是「暂停下载」行
+
+微信文章抓取失败
+  → 链接失效、文章被删、或微信访问受限；这篇会标记失败，继续下一篇
+
+头条显示未登录
+  → 先在浏览器打开 mp.toutiao.com 登录，再重新加载插件试一次
+
+界面显示成功但草稿箱为空
+  → 高概率是「后台直接调接口假成功」；必须改为页面环境调接口（见第八节）
+
+同步失败：图片uri非法
+  → 图片转存流程不完整；正文 img 必须带头条 uri
+
+同步失败：HTTP 502
+  → 重试、加大间隔；外链图用头条拉图方式，避免大图直传
+
+段落裁剪没生效
+  → 可能段落数不够，或正文不是按段落排版，系统应保留全文
+
+
+十二、和原版插件的区别（一句话）
+
+原版：一般是打开某篇文章，手动选平台同步。
+
+定制版：可以从下载日志里一次性提取很多微信链接，批量同步到头条草稿，并支持统一删掉正文头尾段落。
+
+
+十三、以后可以再加的功能（想法）
+
+  - 保存常用的「删前几段 / 删后几段」配置
+  - 导出同步失败的链接清单，方便重试
+  - 成功记录保存并可点击「打开草稿」链接
+  - 重试失败项时保留裁剪与间隔设置
+  - 同步记录在界面上保留约 2 天（若已有则维持）
+
+
+十四、验收标准（给下一个 AI 的自检清单）
+
+  [ ] 粘贴含多条微信链接的日志，能正确解析、去重、跳过「暂停下载」
+  [ ] 批量同步时逐篇顺序执行，篇间有间隔，可取消
+  [ ] 裁剪 X/Y 只作用于正文，裁完无内容则回退原文
+  [ ] 同步完成后，在 profile_v4 草稿箱能看到图文草稿（不是假成功）
+  [ ] 成功记录可打开对应草稿编辑页
+  [ ] 含图微信文同步不报「图片uri非法」
+  [ ] 失败记录有明确环节（提取/同步/其他）和可读原因
+  [ ] 裁剪等 HTML 处理不在无 DOM 的后台环境里硬做
+
+
+================================================================================
+十五、技术实施方案（基于代码库探索后的细化设计）
+================================================================================
+
+本节是对前文业务需求的工程化映射，建立在你已经读完代码库的基础上。
+
+A. 现有架构速览
+
+  项目结构（monorepo）：
+    packages/core/         — 核心库：适配器接口、类型定义、注册表、markdown 工具
+    packages/extension/    — 浏览器插件
+      ├── src/background/  — Service Worker，消息中枢
+      │   ├── index.ts     — 消息路由（handles 20+ message types）
+      │   └── sync-service.ts — 同步编排（performSync 等）
+      ├── src/popup/       — 弹窗 UI（React + zustand + tailwind）
+      │   ├── App.tsx      — 路由：/, /add-cms, /history, /about
+      │   ├── pages/       — HomeNew, History, AddCMS, About
+      │   ├── components/  — SettingsDrawer, SyncDialog 等
+      │   └── stores/      — sync.ts（zustand store）
+      ├── src/content/     — Content Scripts
+      │   ├── extractor.ts — 通用文章提取器 + 编辑器注入
+      │   ├── weixin.ts    — 微信页面专用
+      │   ├── toutiao.ts   — 头条页面专用（fetch 代理）
+      │   └── api.ts       — 全局注入（all_frames）
+      ├── src/editor/      — 编辑器页面（iframe 内嵌的全屏编辑器）
+      └── src/lib/         — 工具库
+    packages/cli/          — CLI 工具
+    packages/mcp-server/   — MCP 服务
+
+  关键消息流（现有单篇同步）：
+    popup → background(SYNC_ARTICLE) → syncToMultiplePlatforms() → adapter.publish()
+                                                                   → content script(图片上传/API)
+
+  头条同步依赖：
+    - 头条 adapter（在 private-adapters git submodule 中，未拉取，但线上版本可用）
+    - content/toutiao.ts（在 mp.toutiao.com 页面上下文执行 fetch）
+    - 图片上传通过头条素材库 API
+
+B. 定制改造范围：只新增以下内容
+
+  新增文件：
+    1. packages/extension/src/popup/pages/BatchLog.tsx
+       — 批量日志转头条页面（主 UI）
+
+    2. packages/extension/src/lib/log-parser.ts
+       — 日志解析器：提取链接、去重、过滤
+
+    3. packages/extension/src/lib/content-trimmer.ts
+       — 正文裁剪工具：按段落裁剪头尾
+
+    4. packages/extension/src/popup/stores/batch-log.ts（可选，视复杂度决定）
+       — 批量同步状态管理（zustand store）
+
+  修改文件（最小化改动）：
+    5. packages/extension/src/popup/App.tsx
+       — 新增一条路由：/batch-log → BatchLog 页面
+       — 在导航栏增加入口按钮
+
+    6. packages/extension/src/background/index.ts
+       — 新增 2 个 message handler：
+           · PARSE_LOG_LINKS  — 解析日志文本，返回链接列表
+           · BATCH_SYNC_START — 启动批量同步（逐篇循环）
+           · BATCH_SYNC_CANCEL — 取消批量同步
+
+C. 各模块详细设计
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  C1. log-parser.ts — 日志解析器                              │
+  ├─────────────────────────────────────────────────────────────┤
+  │  输入：string（用户粘贴的原始日志文本）                        │
+  │  输出：{ links: string[], skipped: number, duplicates: number }│
+  │                                                              │
+  │  逻辑：                                                      │
+  │    1. 按换行分割文本                                          │
+  │    2. 跳过包含「暂停下载」的行                                 │
+  │    3. 从每行中提取 http://mp.weixin.qq.com/s?... 格式的链接    │
+  │    4. 自动修正常见的 URL 编码问题                              │
+  │    5. Set 去重                                               │
+  │    6. 返回链接数组 + 统计信息（跳过了多少、去重了多少）          │
+  └─────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  C2. content-trimmer.ts — 正文裁剪工具                       │
+  ├─────────────────────────────────────────────────────────────┤
+  │  输入：html: string, trimStart: number, trimEnd: number      │
+  │  输出：{ trimmedHtml: string, actualTrimmed: number }        │
+  │                                                              │
+  │  逻辑：                                                      │
+  │    1. 用 DOMParser 解析 HTML（在 popup 或 editor 上下文调用） │
+  │    2. 识别顶级段落元素（p, div, section, h1-h6, blockquote   │
+  │       pre, ul, ol, figure 等块级标签）                        │
+  │    3. 移除前 trimStart 个段落元素                              │
+  │    4. 移除后 trimEnd 个段落元素                                │
+  │    5. 如果段落数 ≤ trimStart + trimEnd，返回原文不裁剪         │
+  │    6. ★ 不裁标题（h1-h6 如果在开头且数量少，保留）             │
+  │    7. 返回裁剪后 HTML                                        │
+  │                                                              │
+  │  注意：必须在有 DOM 的上下文调用（popup 页面或 content script）│
+  │        不能在 Service Worker 中调用                           │
+  └─────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  C3. BatchLog.tsx — 批量日志转头条页面                        │
+  ├─────────────────────────────────────────────────────────────┤
+  │  路由：/batch-log                                            │
+  │                                                              │
+  │  页面布局：                                                   │
+  │    ┌──────────────────────────────────────┐                  │
+  │    │  ← 返回    批量日志转头条             │  顶部导航         │
+  │    ├──────────────────────────────────────┤                  │
+  │    │  粘贴下载日志（文本框，多行）          │  输入区           │
+  │    │  [解析提取链接]                       │                  │
+  │    ├──────────────────────────────────────┤                  │
+  │    │  裁剪设置：删前 [X] 段  删后 [Y] 段    │  裁剪设置         │
+  │    ├──────────────────────────────────────┤                  │
+  │    │  篇间间隔：[5] 秒                     │  间隔设置         │
+  │    ├──────────────────────────────────────┤                  │
+  │    │  提取到 N 条链接：                    │  链接清单         │
+  │    │   1. ✓ https://mp.weixin.qq.com/...  │                  │
+  │    │   2. ✗ https://mp.weixin.qq.com/...  │  (含状态图标)     │
+  │    │   3. ⏳ https://mp.weixin.qq.com/... │                  │
+  │    ├──────────────────────────────────────┤                  │
+  │    │  进度：3/10  成功：2  失败：1          │  进度汇总         │
+  │    │  [批量同步至头条草稿]  [取消]          │  操作按钮         │
+  │    └──────────────────────────────────────┘                  │
+  │                                                              │
+  │  状态管理：                                                   │
+  │    - phase: 'input' | 'parsed' | 'syncing' | 'completed'     │
+  │    - links: Array<{url, status, title?, error?, draftUrl?}>  │
+  │    - trimStart, trimEnd, intervalSeconds                     │
+  │    - progress: { current, total, success, failed }           │
+  └─────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  C4. background/index.ts — 新增 message handler              │
+  ├─────────────────────────────────────────────────────────────┤
+  │                                                              │
+  │  PARSE_LOG_LINKS handler:                                    │
+  │    调用 log-parser.ts 的逻辑（或直接在 handler 内实现）       │
+  │    返回 { links, stats }                                    │
+  │                                                              │
+  │  BATCH_SYNC_START handler:                                   │
+  │    输入：{ links, trimStart, trimEnd, intervalSeconds }      │
+  │    流程：                                                     │
+  │      for each link:                                          │
+  │        1. 检查是否已取消                                       │
+  │        2. 打开微信文章 tab（或复用已有 tab）                    │
+  │        3. 等待页面加载完成                                     │
+  │        4. 发送 EXTRACT_ARTICLE 获取文章内容                    │
+  │        5. 如果 trimStart/trimEnd > 0：                        │
+  │           - 找到有 DOM 的上下文（popup 或 editor 页面）        │
+  │           - 调用 content-trimmer 裁剪正文                     │
+  │        6. 调用现有的 SYNC_ARTICLE，platforms=['toutiao']      │
+  │           （这会走现有的完整同步链路：图片转存→保存草稿）       │
+  │        7. 记录结果（成功/失败+环节+原因）                      │
+  │        8. 发送进度消息到 popup                                │
+  │        9. 等待 intervalSeconds 秒                            │
+  │        10. 关闭 tab（可选，避免积累太多标签页）                 │
+  │                                                              │
+  │    发送给 popup 的进度消息：                                   │
+  │      { type: 'BATCH_SYNC_PROGRESS', index, status, result }  │
+  │      { type: 'BATCH_SYNC_COMPLETE', summary }               │
+  │                                                              │
+  │  BATCH_SYNC_CANCEL handler:                                  │
+  │    设置取消标志，让循环在下一次检查时退出                       │
+  └─────────────────────────────────────────────────────────────┘
+
+D. 关键技术决策
+
+  1. 裁剪在哪里做？
+     → 在 popup 页面做（DOMParser 可用）。
+       或者用 chrome.scripting.executeScript 在一个已有 tab 里做 DOM 操作。
+       裁剪结果（HTML 字符串）传给 background，background 再传给同步流程。
+
+  2. 微信文章如何打开？
+     → 用 chrome.tabs.create 打开微信文章链接，等待加载完成后通过
+       chrome.tabs.sendMessage 发 EXTRACT_ARTICLE 获取内容。
+       提取完后可以关闭 tab，避免用户浏览器 tab 堆积。
+
+  3. 同步如何调用？
+     → 直接调用现有的 performSync()（sync-service.ts），
+       或发送 SYNC_ARTICLE 消息给 background 自己的 handler（自调用）。
+       推荐方式：在 BATCH_SYNC_START handler 内，直接导入并调用 performSync()，
+       传入 article 和 platforms: ['toutiao']。
+       这会走完整的现有同步链路（含图片转存、content script 通信等）。
+
+  4. 篇间间隔如何实现？
+     → 简单的 setTimeout/delay Promise，在 for 循环中 await。
+
+  5. 取消如何实现？
+     → 用一个 { cancelled: boolean } 标志，每篇开始前检查。
+       取消时设置标志，循环退出。
+
+  6. 错误如何处理？
+     → try/catch 包裹每篇文章的处理，失败记录到 results 数组，
+       继续下一篇，不中断整体流程。
+
+E. 与现有代码的交互点
+
+  ┌──────────────────────┬──────────────────────────────────────┐
+  │  现有模块              │  交互方式                             │
+  ├──────────────────────┼──────────────────────────────────────┤
+  │  extractor.ts         │  发 EXTRACT_ARTICLE 到微信 tab        │
+  │  (微信文章提取)        │  获取 {title, html, markdown, cover}  │
+  ├──────────────────────┼──────────────────────────────────────┤
+  │  sync-service.ts      │  调用 performSync(article,           │
+  │  (同步编排)            │    ['toutiao'], options, callbacks)  │
+  ├──────────────────────┼──────────────────────────────────────┤
+  │  头条 adapter         │  被 performSync 内部调用              │
+  │  (图片上传+草稿保存)   │  不需要直接交互                       │
+  ├──────────────────────┼──────────────────────────────────────┤
+  │  toutiao.ts           │  被头条 adapter 内部使用               │
+  │  (content script)     │  不需要直接交互                       │
+  ├──────────────────────┼──────────────────────────────────────┤
+  │  App.tsx              │  新增 <Route path="/batch-log">      │
+  │  (路由)               │  导航栏新增入口按钮                    │
+  └──────────────────────┴──────────────────────────────────────┘
+
+F. 实施顺序建议
+
+  第1步：log-parser.ts（纯函数，无依赖，可独立测试）
+  第2步：content-trimmer.ts（纯函数，依赖 DOM，popup 环境可用）
+  第3步：BatchLog.tsx 页面（UI + 交互）
+  第4步：App.tsx 路由 + 导航入口
+  第5步：background/index.ts 新增 handler（PARSE_LOG_LINKS + BATCH_SYNC_START + BATCH_SYNC_CANCEL）
+  第6步：端到端联调测试
+  第7步：按验收清单逐项验证
+
+
+================================================================================
+十六、写给 AI 的实施提示（编码时注意）
+================================================================================
+
+  1. 不要用 `document` 或 `window` 在 Service Worker（background/index.ts）里。
+     需要 DOM 的操作必须放在 popup、editor 或 content script 中。
+
+  2. 调用 performSync 时，article 对象需要包含：
+        { title, html, markdown, cover, source?: { url, platform } }
+
+  3. 微信文章提取后的 article 格式就是 extractor.ts 返回的 ExtractedArticle，
+     直接映射给 performSync 即可，字段完全对应。
+
+  4. BATCH_SYNC_PROGRESS 消息需要带上 syncId，避免与 popup store 中
+     现有的 SYNC_PROGRESS 监听器混淆。建议用独立的 message type。
+
+  5. performSync 内部会做平台预处理（PREPROCESS_FOR_PLATFORMS），
+     裁剪应该在预处理之前做，确保裁剪后的 HTML 进入预处理流程。
+
+  6. 头条 adapter 会处理图片上传，但这些图片必须先在微信文章里被正确提取。
+     extractor.ts 的 extractWeixinArticle() 已处理这一点。
+
+  7. 批量同步的进度存储建议单独存一个 key（如 'batchSyncState'），
+     不与现有的 'activeSyncState' 混用，避免 popup 首页误读。
