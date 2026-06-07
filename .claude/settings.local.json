@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git remote *)",
+      "Bash(git branch *)",
+      "Bash(git push *)",
+      "Bash(git add *)",
+      "Bash(git commit -m 'v1.0: 桑桑定制款第一个正式版本 *)",
+      "Bash(git tag *)"
+    ]
+  }
+}
